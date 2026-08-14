@@ -8,7 +8,6 @@ import os
 import sys
 from pathlib import Path
 
-_BINARY_SNIFF = 8192
 _MAX_BYTES = 5 * 1024 * 1024
 _PREVIEW_LINES = 8
 _NOISE_DIRS = {
@@ -22,22 +21,15 @@ _NOISE_DIRS = {
 }
 
 
-def _is_binary(raw: bytes) -> bool:
-    return b"\x00" in raw[:_BINARY_SNIFF]
-
-
 def _significant_lines(path: Path) -> list[tuple[int, str]]:
     """Return (lineno, normalized_text) for non-empty, non-comment-only lines."""
     try:
         data = path.read_bytes()
     except OSError:
         return []
-    if not data or len(data) > _MAX_BYTES or _is_binary(data):
+    if not data or len(data) > _MAX_BYTES or b"\x00" in data[:8192]:
         return []
-    try:
-        text = data.decode("utf-8", errors="replace")
-    except UnicodeDecodeError:
-        return []
+    text = data.decode("utf-8", errors="replace")
     sig: list[tuple[int, str]] = []
     for idx, raw in enumerate(text.splitlines(), start=1):
         norm = raw.rstrip()
@@ -61,8 +53,7 @@ def _collect_files(paths: list[str], include_hidden: bool) -> list[Path]:
                 for d in dirs
                 if d not in _NOISE_DIRS and (include_hidden or not d.startswith("."))
             ]
-            names = [n for n in names if include_hidden or not n.startswith(".")]
-            for name in sorted(names):
+            for name in sorted(n for n in names if include_hidden or not n.startswith(".")):
                 files.append(Path(root) / name)
     return files
 
@@ -79,16 +70,12 @@ def find_duplicates(paths: list[str], min_lines: int, include_hidden: bool):
             window.setdefault(key, []).append((fi, si))
 
     raw_blocks: dict[tuple[str, ...], dict[int, set[int]]] = {}
-    for key, positions in window.items():
+    for positions in window.values():
         if len(positions) < 2:
             continue
-        for ai in range(len(positions)):
-            fa, sa = positions[ai]
+        for ai, (fa, sa) in enumerate(positions):
             sig_a = sigs[fa]
-            for bi in range(ai + 1, len(positions)):
-                fb, sb = positions[bi]
-                if fa == fb and sa == sb:
-                    continue
+            for fb, sb in positions[ai + 1 :]:
                 sig_b = sigs[fb]
                 run = min_lines
                 while (
@@ -98,8 +85,6 @@ def find_duplicates(paths: list[str], min_lines: int, include_hidden: bool):
                 ):
                     run += 1
                 content = tuple(t for _, t in sig_a[sa : sa + run])
-                if len(content) < min_lines:
-                    continue
                 loc = raw_blocks.setdefault(content, {})
                 loc.setdefault(fa, set()).add(sig_a[sa][0])
                 loc.setdefault(fb, set()).add(sig_b[sb][0])
@@ -108,14 +93,11 @@ def find_duplicates(paths: list[str], min_lines: int, include_hidden: bool):
         """True if every occurrence of block B sits inside an occurrence of block C."""
         if b_len >= c_len:
             return False
-        for fi, starts in b_loc.items():
-            covered = c_loc.get(fi)
-            if not covered:
-                return False
-            for s_b in starts:
-                if not any(s_c <= s_b and s_b + b_len <= s_c + c_len for s_c in covered):
-                    return False
-        return True
+        return all(
+            any(s_c <= s_b and s_b + b_len <= s_c + c_len for s_c in c_loc.get(fi, ()))
+            for fi, starts in b_loc.items()
+            for s_b in starts
+        )
 
     ordered = sorted(raw_blocks.items(), key=lambda kv: -len(kv[0]))
     kept: list[tuple[tuple[str, ...], dict[int, set[int]]]] = []
@@ -126,6 +108,10 @@ def find_duplicates(paths: list[str], min_lines: int, include_hidden: bool):
     return kept, files
 
 
+def _duplicated_lines(blocks) -> int:
+    return sum(len(c) * (sum(len(v) for v in loc.values()) - 1) for c, loc in blocks)
+
+
 def _render_human(blocks, files: list[Path]) -> str:
     lines = [
         "=" * 60,
@@ -133,24 +119,22 @@ def _render_human(blocks, files: list[Path]) -> str:
         "=" * 60,
     ]
     for i, (content, loc) in enumerate(blocks, start=1):
-        total_occ = sum(len(v) for v in loc.values())
         lines.append("")
-        lines.append(f"  Block {i}: {len(content)} lines — {total_occ} occurrence(s)")
+        lines.append(
+            f"  Block {i}: {len(content)} lines — {sum(len(v) for v in loc.values())} occurrence(s)"
+        )
         for fi in sorted(loc):
-            fname = files[fi]
             for lineno in sorted(loc[fi]):
-                lines.append(f"    {fname}:{lineno}")
-        preview = content[:_PREVIEW_LINES]
-        for text in preview:
+                lines.append(f"    {files[fi]}:{lineno}")
+        for text in content[:_PREVIEW_LINES]:
             lines.append(f"      | {text}")
         if len(content) > _PREVIEW_LINES:
             lines.append(f"      | … ({len(content) - _PREVIEW_LINES} more line(s))")
-    dup_lines = sum(len(c) * (sum(len(v) for v in loc.values()) - 1) for c, loc in blocks)
     lines.append("")
     lines.append("=" * 60)
     lines.append(
         f"  Scanned {len(files)} file(s) — {len(blocks)} duplicate block(s), "
-        f"{dup_lines} duplicated line(s)."
+        f"{_duplicated_lines(blocks)} duplicated line(s)."
     )
     return "\n".join(lines)
 
@@ -172,9 +156,7 @@ def _render_json(blocks, files: list[Path]) -> str:
         "summary": {
             "files": len(files),
             "blocks": len(blocks),
-            "duplicated_lines": sum(
-                len(c) * (sum(len(v) for v in loc.values()) - 1) for c, loc in blocks
-            ),
+            "duplicated_lines": _duplicated_lines(blocks),
         },
     }
     return json.dumps(payload, indent=2)
